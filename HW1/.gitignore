@@ -1,0 +1,21 @@
+# 忽略作業系統產生的檔案
+.DS_Store
+Thumbs.db
+
+# 忽略本地的環境變數檔案（可能包含密碼！）
+.env
+*.env
+
+# 忽略 Python 虛擬環境
+venv/
+*.pyc
+
+# 忽略 Node.js 的依賴套件（應在 Docker build 時才安裝）
+node_modules/
+npm-debug.log
+
+# 忽略日誌檔
+*.log
+
+# 忽略 Docker build 產生的本地資料
+docker-data/
