@@ -1,0 +1,261 @@
+From c5a3a8b5840ccee95c9a5c400e3efd6e60656bb2 Mon Sep 17 00:00:00 2001
+From: Jyun <alex14518@gmail.com>
+Date: Sun, 23 Nov 2025 18:54:32 +0000
+Subject: [PATCH] modified_1
+
+---
+ include/linux/syscalls.h          |   4 +
+ include/uapi/asm-generic/unistd.h |   8 +-
+ kernel/Makefile                   |   3 +-
+ kernel/revstr.c                   |  43 ++++++++++
+ kernel/tempbuf.c                  | 138 ++++++++++++++++++++++++++++++
+ 5 files changed, 194 insertions(+), 2 deletions(-)
+ create mode 100644 kernel/revstr.c
+ create mode 100644 kernel/tempbuf.c
+
+diff --git a/include/linux/syscalls.h b/include/linux/syscalls.h
+index a34b0f9a9..f0e271c50 100644
+--- a/include/linux/syscalls.h
++++ b/include/linux/syscalls.h
+@@ -1276,6 +1276,10 @@ asmlinkage long sys_old_mmap(struct mmap_arg_struct __user *arg);
+  */
+ asmlinkage long sys_ni_syscall(void);
+ 
++asmlinkage long sys_revstr(char __user *str, size_t n);
++
++asmlinkage long sys_tempbuf(int mode, void __user *data, size_t size);
++
+ #endif /* CONFIG_ARCH_HAS_SYSCALL_WRAPPER */
+ 
+ 
+diff --git a/include/uapi/asm-generic/unistd.h b/include/uapi/asm-generic/unistd.h
+index 45fa180cc..7e9da4eda 100644
+--- a/include/uapi/asm-generic/unistd.h
++++ b/include/uapi/asm-generic/unistd.h
+@@ -886,8 +886,14 @@ __SYSCALL(__NR_futex_waitv, sys_futex_waitv)
+ #define __NR_set_mempolicy_home_node 450
+ __SYSCALL(__NR_set_mempolicy_home_node, sys_set_mempolicy_home_node)
+ 
++#define __NR_revstr 451
++__SYSCALL(__NR_revstr, sys_revstr)
++
++#define __NR_tempbuf 452
++__SYSCALL(__NR_tempbuf, sys_tempbuf)
++
+ #undef __NR_syscalls
+-#define __NR_syscalls 451
++#define __NR_syscalls 453
+ 
+ /*
+  * 32 bit systems traditionally used different
+diff --git a/kernel/Makefile b/kernel/Makefile
+index d754e0be1..6bc1e00e7 100644
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -10,7 +10,8 @@ obj-y     = fork.o exec_domain.o panic.o \
+ 	    extable.o params.o \
+ 	    kthread.o sys_ni.o nsproxy.o \
+ 	    notifier.o ksysfs.o cred.o reboot.o \
+-	    async.o range.o smpboot.o ucount.o regset.o
++	    async.o range.o smpboot.o ucount.o regset.o \
++		revstr.o tempbuf.o
+ 
+ obj-$(CONFIG_USERMODE_DRIVER) += usermode_driver.o
+ obj-$(CONFIG_MODULES) += kmod.o
+diff --git a/kernel/revstr.c b/kernel/revstr.c
+new file mode 100644
+index 000000000..d05ff8908
+--- /dev/null
++++ b/kernel/revstr.c
+@@ -0,0 +1,43 @@
++#include <linux/kernel.h>
++#include <linux/syscalls.h>
++#include <linux/uaccess.h>
++#include <linux/slab.h>
++
++SYSCALL_DEFINE2(revstr, char __user *, str, size_t, n)
++{
++    char *k_str;
++    int i, j;
++    long ret;
++
++    k_str = kmalloc(n + 1, GFP_KERNEL);
++    if (!k_str) {
++        return -ENOMEM;
++    }
++
++    ret = copy_from_user(k_str, str, n);
++    if (ret != 0) {
++        kfree(k_str);
++        return -EFAULT;
++    }
++
++    k_str[n] = '\0';
++
++    printk(KERN_INFO "The origin string: %s\n", k_str);
++
++    for (i = 0, j = n - 1; i < j; i++, j--) {
++        char temp = k_str[i];
++        k_str[i] = k_str[j];
++        k_str[j] = temp;
++    }
++
++    printk(KERN_INFO "The reversed string: %s\n", k_str);
++
++    ret = copy_to_user(str, k_str, n);
++    if (ret != 0) {
++        kfree(k_str);
++        return -EFAULT;
++    }
++
++    kfree(k_str);
++    return 0;
++}
+\ No newline at end of file
+diff --git a/kernel/tempbuf.c b/kernel/tempbuf.c
+new file mode 100644
+index 000000000..7dd7d06af
+--- /dev/null
++++ b/kernel/tempbuf.c
+@@ -0,0 +1,138 @@
++#include <linux/kernel.h>
++#include <linux/syscalls.h>
++#include <linux/uaccess.h>
++#include <linux/slab.h>
++#include <linux/list.h>
++#include <linux/mutex.h>
++#include <linux/string.h>
++#include <linux/errno.h>
++
++struct temp_node
++{
++    char *string;
++    size_t len;
++    struct list_head list;
++};
++
++static LIST_HEAD(tempbuf_list);
++static DEFINE_MUTEX(mutex);
++
++#define TEMPBUF_PRINT 0
++#define TEMPBUF_ADD 1
++#define TEMPBUF_REMOVE 2
++
++SYSCALL_DEFINE3(tempbuf, int, mode, void __user *, data, size_t, size)
++{
++    long ret = 0;
++    struct temp_node *new_node, *node, *tmp_node;
++    char *str_to_add_remove = NULL;
++    char *print_buffer = NULL;
++    size_t now_len = 0;
++    size_t byte_to_copy = 0;
++    bool find = false;
++
++    switch (mode) {
++        case TEMPBUF_ADD:
++            str_to_add_remove = kmalloc(size + 1, GFP_KERNEL);
++            if (!str_to_add_remove) {
++                ret = -ENOMEM;
++                goto out;
++            }
++            if (copy_from_user(str_to_add_remove, data, size)) {
++                ret = -EFAULT;
++                goto out_free_kstr;
++            }
++            str_to_add_remove[size] = '\0';
++            new_node = kmalloc(sizeof(struct temp_node), GFP_KERNEL);
++            if (!new_node) {
++                ret = -ENOMEM;
++                goto out_free_kstr;
++            }
++            new_node->string = str_to_add_remove;
++            new_node->len = size;
++            INIT_LIST_HEAD(&new_node->list);
++            mutex_lock(&mutex);
++            list_add_tail(&new_node->list, &tempbuf_list);
++            mutex_unlock(&mutex);
++
++            printk(KERN_INFO "[tempbuf] Added: %s\n", str_to_add_remove);
++            ret = 0;
++            goto out;
++        
++        case TEMPBUF_REMOVE:
++            str_to_add_remove = kmalloc(size + 1, GFP_KERNEL);
++            if (!str_to_add_remove) {
++                ret = -ENOMEM;
++                goto out;
++            }
++            if (copy_from_user(str_to_add_remove, data, size)) {
++                ret = -EFAULT;
++                goto out_free_kstr;
++            }
++            str_to_add_remove[size] = '\0';
++            mutex_lock(&mutex);
++            list_for_each_entry_safe(node, tmp_node, &tempbuf_list, list) {
++                if (node->len == size && strncmp(node->string, str_to_add_remove, size) == 0) {
++                    printk(KERN_INFO "[tempbuf] Removed: %s\n", node->string);
++                    list_del(&node->list);
++                    kfree(node->string);
++                    kfree(node);
++                    find = true;
++                    break;
++                }
++            }
++            mutex_unlock(&mutex);
++            if (find) {
++                ret = 0;
++            }
++            else {
++                ret = -ENOENT;
++            }
++            goto out_free_kstr;
++
++        case TEMPBUF_PRINT:
++            print_buffer = kmalloc(513, GFP_KERNEL);
++            if (!print_buffer) {
++                ret = -ENOMEM;
++                goto out;
++            }
++            print_buffer[0] = '\0';
++            mutex_lock(&mutex);
++            list_for_each_entry(node, &tempbuf_list, list) {
++                size_t required = now_len + (now_len > 0 ? 1 : 0) + node->len;
++                if (required >= 513) {
++                    printk(KERN_WARNING "[tempbuf] Print buffer overflow, truncating output.\n");
++                    break;
++                }
++                if (now_len > 0) {
++                    print_buffer[now_len++] = ' ';
++                }
++                memcpy(&print_buffer[now_len], node->string, node->len);
++                now_len += node->len;
++            }
++            print_buffer[now_len] = '\0';
++            mutex_unlock(&mutex);
++            
++            printk(KERN_INFO "[tempbuf] %s\n", print_buffer);
++            byte_to_copy = min(now_len, size);
++            if (copy_to_user(data, print_buffer, byte_to_copy)) {
++                ret = -EFAULT;
++                goto out_free_kprint;
++            }
++            ret = byte_to_copy;
++            goto out_free_kprint;
++
++        default:
++            ret = -EINVAL;
++            goto out;
++    }
++    out_free_kprint:
++        kfree(print_buffer);
++        goto out;
++
++    out_free_kstr:
++        kfree(str_to_add_remove);
++
++    out:
++        return ret;
++}
+-- 
+2.43.0
+
